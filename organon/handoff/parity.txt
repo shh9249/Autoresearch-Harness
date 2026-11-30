@@ -1,0 +1,10 @@
+v1 matches upstream: [
+  { best_id: 'c000002', best_fitness: 14, remaining: 4 },
+  { best_id: 'c000004', best_fitness: 18, remaining: 2 },
+  { best_id: 'c000006', best_fitness: 22, remaining: 0 }
+] turns: 1 2 3 
+v2 matches upstream: [
+  { best_id: 'c000002', best_fitness: 14, remaining: 4 },
+  { best_id: 'c000004', best_fitness: 18, remaining: 2 },
+  { best_id: 'c000006', best_fitness: 22, remaining: 0 }
+] turns: 1 2 3 

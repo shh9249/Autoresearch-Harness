@@ -1,0 +1,9 @@
+
+ RUN  v4.1.11 <organon>/plugins/dsh-evolve-loop
+
+
+ Test Files  8 passed (8)
+      Tests  65 passed (65)
+   Start at  12:11:17
+   Duration  22.57s (transform 2.56s, setup 0ms, import 6.79s, tests 48.54s, environment 2ms)
+
