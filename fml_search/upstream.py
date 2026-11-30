@@ -41,11 +41,10 @@ def search_policy(
     node = root
     while True:
         path.append(node)
-        selectable = [c for c in node.children if not c.is_buggy or c.explore_count > 0]
-        if not selectable:
+        if not node.children:
             return path
         node = max(
-            selectable,
+            node.children,
             key=lambda c: uct_value(c, node, uct_c, global_max_q, global_min_q, direction),
         )
 
@@ -321,7 +320,7 @@ class ProgramDatabase:
         self._update_best(program, island_id)
 
         # Update diversity reference set (greedy max-diversity selection)
-        if not program.is_buggy:
+        if not program.is_buggy and self._archive_identity(program.id) == program.id:
             self._update_diversity_reference_set()
 
     def _update_diversity_reference_set(self) -> None:
@@ -334,7 +333,7 @@ class ProgramDatabase:
         all_codes = [
             self._concat_code(p.code_snapshot)[:_DIVERSITY_CODE_MAX_LEN]
             for p in self.programs.values()
-            if not p.is_buggy and p.code_snapshot
+            if not p.is_buggy and p.code_snapshot and self._archive_identity(p.id) == p.id
         ]
         if not all_codes:
             return
@@ -439,7 +438,7 @@ class ProgramDatabase:
                 if prog.migrated:
                     continue
                 for dst_island in dst_islands:
-                    if dst_island == src_island:
+                    if not self._can_migrate_to(prog, dst_island):
                         continue
                     migrant = Program(
                         code_snapshot=dict(prog.code_snapshot),
@@ -494,10 +493,7 @@ class ProgramDatabase:
                 # (a) Entire archive empty → fall back to weighted island
                 return self._sample_from_island_weighted(island_id)
 
-            archive_on_island = [
-                pid for pid in valid_archive
-                if self.programs[pid].island == island_id
-            ]
+            archive_on_island = self._archive_members_on_island(valid_archive, island_id)
             if archive_on_island:
                 return self.programs[self.rng.choice(archive_on_island)]
 
@@ -749,6 +745,15 @@ class ProgramDatabase:
             return p1.primary_metric > p2.primary_metric
         return p1.primary_metric < p2.primary_metric
 
+    def _archive_identity(self, program_id: str) -> str:
+        return program_id
+
+    def _archive_members_on_island(self, archive, island_id):
+        return [pid for pid in archive if self.programs[pid].island == island_id]
+
+    def _can_migrate_to(self, program, island_id):
+        return program.island != island_id
+
     def _update_archive(self, program: Program) -> None:
         """Update global archive of elite programs.
 
@@ -757,7 +762,7 @@ class ProgramDatabase:
         if program.is_buggy:
             return
 
-        self.archive.add(program.id)
+        self.archive.add(self._archive_identity(program.id))
 
         # Trim archive to max size
         if len(self.archive) > self.archive_size:
@@ -859,6 +864,10 @@ class JournalEntry:
     status: str
     primary_metric: Optional[float]
     idea: str  # full text, no truncation
+
+
+def is_inherited_attempt(record) -> bool:
+    return getattr(record, "inherited_history", False) or getattr(record, "inherited_from_ar", False)
 
 
 def format_journal(entries: List[JournalEntry], metric_name: str, n_recent: int = 30) -> str:
@@ -1137,10 +1146,16 @@ class Prompts:
                 metric_str = f"{rec.primary_metric:.6f}"
             else:
                 metric_str = "       N/A"
+            inherited = is_inherited_attempt(rec)
+            description = rec.description if inherited else rec.description[:120]
             lines.append(
                 f"{rec.step_id:4d} | {metric_str:>10s} | "
-                f"{rec.status:<7s} | {rec.description[:120]}"
+                f"{rec.status:<7s} | {description}"
             )
+            if inherited and rec.change_summary:
+                lines.append(f"  Actual change: {rec.change_summary}")
+            if inherited and rec.error and str(rec.error) != description:
+                lines.append(f"  Failure: {rec.error}")
         return "\n".join(lines)
 
     def _build_evolution_instruction(
@@ -1307,7 +1322,7 @@ class Prompts:
             f"## Baseline\n{self._format_metric_line(self.baseline_primary_metric, 'Baseline')}\n\n"
             "## Instructions\n"
             "Propose AND implement a novel algorithmic improvement.\n"
-            "Use the editor's requested output format."
+            "- Describe your plan in 3-5 sentences before implementing."
         )
 
         return instruction
@@ -1335,7 +1350,7 @@ class Prompts:
             "Make a single, targeted improvement to boost the metric further.\n"
             "- Focus on one specific change, not multiple simultaneous modifications.\n"
             "- Do not repeat approaches that have already been tried (see previous attempts).\n"
-            "Use the editor's requested output format."
+            "- Describe your improvement plan in 3-5 sentences before implementing."
         )
 
         return instruction

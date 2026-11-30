@@ -150,7 +150,9 @@ def evaluate(request):
         if record['exit_code']!=0:
             fail({'compile':'compile_error','run':'runtime_error'}.get(name,'infrastructure_error'),name+'_nonzero_exit','See stderr artifact')
         return record
-    env=os.environ.copy()
+    env={k:v for k,v in os.environ.items() if k.upper() in
+         {"SYSTEMROOT","WINDIR","TEMP","TMP","PATH","COMSPEC","SYSTEMDRIVE","PATHEXT"}}
+    env["PYTHONHASHSEED"]="0"
     env.pop('DEEPSEEK_API_KEY', None)
     try:
         if request.get('task_id')!='ahc026': fail('unsupported_task','only_ahc026','AHC025/027 are not implemented by this adapter')
@@ -198,7 +200,8 @@ def evaluate(request):
         else:
             python=tool('python',sys.executable); result['toolchain']['python']=str(python)
             phase('compile',[python,'-I','-m','py_compile',copied])
-            command=[python,'-I','-B',copied]
+            command=[python,'-s','-P','-B','-c',
+                     "import random,runpy,sys; random.seed(0); sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')",copied]
         execution=phase('run',command,input_path)
         if digest(input_path)!=result['input_sha256']:
             fail('invalid_output','input_modified_by_candidate','Candidate changed the saved benchmark input')

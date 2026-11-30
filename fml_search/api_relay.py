@@ -10,15 +10,16 @@ from uuid import uuid4
 
 from .candidate import APIError, deepseek
 from .checkpoint import dump
+from .control import deepseek_decision
 
 
-def request(directory, role, prompt, json_output):
+def request(directory, role, prompt, json_output, *, controller=False):
     directory = Path(directory)
     if not (directory/"ready").is_file():
         raise APIError("Model relay is unavailable.")
     stem = uuid4().hex
     dest = directory/f"{stem}.reply"
-    dump(directory/f"{stem}.request", dict(role=role,prompt=prompt,json_output=json_output))
+    dump(directory/f"{stem}.request", dict(role=role,prompt=prompt,json_output=json_output,controller=controller))
     deadline = monotonic() + 390
     while monotonic() < deadline:
         if dest.is_file():
@@ -46,7 +47,11 @@ def serve(directory, seconds):
             if (not isinstance(data["role"], str) or not isinstance(data["prompt"], str)
                     or type(data["json_output"]) is not bool):
                 raise ValueError("Invalid relay request.")
-            result = dict(content=deepseek(data["role"], data["prompt"], json_output=data["json_output"]))
+            if data.get("controller") is True:
+                content = deepseek_decision(data["role"], data["prompt"])
+            else:
+                content = deepseek(data["role"], data["prompt"], json_output=data["json_output"])
+            result = dict(content=content)
         except (APIError, ValueError, OSError, KeyError) as exc:
             result = dict(error=str(exc))
         dump(path.with_suffix(".reply"), result)

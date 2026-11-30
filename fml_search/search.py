@@ -1,13 +1,16 @@
 """Standalone FML search configurations over a fixed worker and evaluator."""
 import json
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 from . import upstream as u
-from .candidate import APIError, deepseek, run_candidate
+from .candidate import APIError, deepseek, deepseek_json, run_candidate
 from .checkpoint import History, Writer, candidate_row, dump
+from .control import review_edit
 from .editor import validate_names
+from .oe_import import ImportedHistoryDatabase
 from . import multibranch, oe_state, rebuild
 
 
@@ -18,7 +21,7 @@ class Context(u.Prompts):
 
 def run_search(method, *, sources, baseline, task, budget, output, evaluate, model=deepseek,
                metric="score", direction="higher", max_repairs=2, branches=3, islands=3,
-               task_id=None, task_system="", evaluation_protocol=None, review=None, stage_index=None,
+               task_id=None, task_system="", evaluation_protocol=None, review=None, stage_index=None, first_candidate_id=None,
                effective=lambda parent, changed: parent != changed):
     """Run a fresh search. Callbacks can execute concurrently for multi_ar."""
     validate_names(sources)
@@ -30,23 +33,24 @@ def run_search(method, *, sources, baseline, task, budget, output, evaluate, mod
                            candidates=[initial], cutoff=0, task_description=task, source=method,
                            evaluation_protocol=evaluation_protocol, task_system=task_system), output)
     return _run(method, history, False, sources, budget, output, evaluate, model,
-                max_repairs, branches, islands, effective, fresh=True, review=review, stage_index=stage_index)
+                max_repairs, branches, islands, effective, fresh=True, review=review, stage_index=stage_index,
+                first_candidate_id=first_candidate_id)
 
 
 def resume_search(checkpoint, *, method, history_mode, budget, output, evaluate, model=deepseek,
                   max_repairs=2, branches=None, islands=None, effective=lambda parent, changed: parent != changed,
-                  review=None, stage_index=None):
+                  review=None, stage_index=None, first_candidate_id=None):
     """Run one segment and publish a new public checkpoint in its own output directory."""
     if history_mode not in ("inherit", "best_only"):
         raise ValueError("history_mode must be inherit or best_only")
     history = History.read(checkpoint)
     return _run(method, history, history_mode == "inherit", history.sources(history.best),
                 budget, output, evaluate, model, max_repairs, branches, islands, effective,
-                review=review, stage_index=stage_index)
+                review=review, stage_index=stage_index, first_candidate_id=first_candidate_id)
 
 
 def _run(method, history, inherit, sources, budget, output, evaluate, model,
-         max_repairs, branches, islands, effective, fresh=False, review=None, stage_index=None):
+         max_repairs, branches, islands, effective, fresh=False, review=None, stage_index=None, first_candidate_id=None):
     if method not in ("ar","multi_ar","aira_mcts","openevolve"):
         raise ValueError("Unknown search method.")
     baseline = history.best["score"]
@@ -76,6 +80,8 @@ def _run(method, history, inherit, sources, budget, output, evaluate, model,
             original = history.root["score"]
             role += f"\nOriginal baseline reference: {metric} = {original} ({direction} is better)."
         return raw_model(f"{system}\n\n{role}" if system else role, prompt)
+    if review is None:
+        review = partial(review_edit, deepseek_json if raw_model is deepseek else model)
     ctx = Context()
     ctx.metric_name,ctx.metric_direction,ctx.task_description = metric,direction,task
     ctx.baseline_primary_metric = history.root["score"] if inherit else baseline
@@ -101,56 +107,105 @@ def _run(method, history, inherit, sources, budget, output, evaluate, model,
             cursor, wave_start, siblings = 0, len(journal), []
             shared_background = ""
             if method == "multi_ar":
-                if inherit and history.meta["source"] in ("ar", "aira_mcts", "openevolve"):
-                    ctx.experiment_log = heads[0].shared_ar_history
-                    label = {"ar":"AR", "aira_mcts":"AIRA", "openevolve":"OE"}[history.meta["source"]]
-                    shared_background = f"\n\n## Shared {label} history before branching\n" + ctx._format_experiment_log()
                 baseline_step = 0 if inherit else history.best["step"]
                 multi_state = multibranch.entry(history, heads, journal, shared_background,
                                                 baseline_step, original_reference)
-    writer = Writer(history, output, method, ar_state, multi_state, aira_state)
+    writer = Writer(history, output, method, ar_state, multi_state, aira_state, first_candidate_id=first_candidate_id)
     records = []
+    def propose(prompt):
+        try:
+            return model("You are an autonomous researcher. Propose one specific experimental idea.", prompt).strip(), None
+        except APIError as exc:
+            return "", str(exc)
+
     def candidate(slot,parent,group,proposal,code,error=None):
         return run_candidate(slot=slot,parent=parent,group=group,task=task,proposal=proposal,
+                metric_name=metric,direction=direction,
                 sources=code,directory=output,model=model,evaluate=evaluate,max_repairs=max_repairs,
                 effective=effective,proposal_error=error,candidate_id=writer.new_id(slot),
-                parent_id=writer.ids[parent],review=review)
-    def analyze(record):
-        last_attempt = [{k:v for k,v in a.items() if not k.endswith("_seconds")}
-                        for a in record["attempts"][-1:]]
-        prompt = (f"Analyze these experiment results briefly.\n## Task\n{task}\n"
-                  f"Plan: {record['proposal'][:300]}\nMetric: {record['metric']}\n"
-                  f"Outcome: {record['status']}\nLast attempt: {last_attempt}\n"
-                  "In 2-3 sentences explain what worked and suggest a next experiment.")
+                parent_id=writer.ids[parent],review=review,
+                explicit_proposal=method in ("ar", "multi_ar"))
+    def candidate_error(record):
+        if record["attempts"]:
+            return record["attempts"][-1].get("failure", {}).get("message", "")
+        return record.get("error", "")
+
+    def analyze(record, role, prompt, limit):
         try:
-            return model("You are an experiment analyst. Be concise and actionable.",prompt)
-        except APIError as exc:
+            return model(role, prompt).strip()[:limit]
+        except Exception as exc:
             record["analysis_error"] = str(exc)
-            return ""
+            return f"(analysis failed: {exc})"
+
+    def analyze_aira(record, node):
+        parent = node.parent
+        if node.action == "draft":
+            draft_number = sum(child.action == "draft" for child in parent.children)
+            plan = f"Draft #{draft_number}"
+        else:
+            plan = f"Improve from node {parent.node_id}"
+        prompt = (
+            f"Analyze these ML experiment results briefly.\n\n## Task\n{task}\n\n"
+            f"Action: {node.action}\nPlan: {plan}\n"
+            f"{ctx._format_metric_line(node.primary_metric, 'Execution result')}\n"
+            f"Success: {not node.is_buggy}\nError: {(node.error_context or '')[:300]}\n\n"
+            "Provide a concise analysis (2-3 sentences): what worked, what didn't, "
+            "and one concrete suggestion for the next iteration."
+        )
+        return analyze(record, "You are an ML experiment analyst. Be concise and actionable.", prompt, 500)
+
+    def analyze_oe(record):
+        error = candidate_error(record)
+        if len(error) > 1500:
+            error = "..." + error[-1500:]
+        prompt = (
+            f"Briefly analyze this ML experiment result.\n\n## Task\n{task[:500]}\n\n"
+            f"## Execution Result\nSuccess: {record['status'] == 'success'}\n"
+            f"Primary Metric ({metric}): {record['metric']}\n"
+        )
+        if error:
+            prompt += f"Error output:\n```\n{error[:500]}\n```\n\n"
+        prompt += (
+            "Provide a concise summary (2-3 sentences): what was attempted, "
+            "what the result was, and what to try next."
+        )
+        return analyze(record, "You are an ML experiment analyst. Be concise.", prompt, 300)
     if method in ("ar","multi_ar"):
         with ThreadPoolExecutor(max_workers=max(1,min(count,budget))) as pool:
             round_idx = 0
+            last = history.rows[-1]["provenance"]
+            if stage_index is not None and last.get("stage") == stage_index:
+                round_idx = last["round_idx"] + int(cursor == 0)
             while len(records)<budget:
                 batch = heads[cursor:cursor+budget-len(records)]
                 ctx.journal = journal[:wave_start]
-                plans = []
-                for h in batch:
+                proposals, pending_proposals = {}, {}
+                # Only initialized branches have prompts independent of sibling proposals.
+                proposal_order = sorted(batch, key=multibranch.needs_initial_proposal) if method == "multi_ar" else batch
+                for h in proposal_order:
+                    initial = method == "multi_ar" and multibranch.needs_initial_proposal(h)
                     ctx.sources,ctx.current_best_metric,ctx.experiment_log = h.code,h.best_metric,h.history
                     if method=="ar":
                         prompt=ctx._build_idea_prompt()
-                    elif not h.history:
+                    elif initial:
                         prompt=ctx._build_branch_init_prompt(h,siblings)
                     else:
                         prompt=ctx._build_idea_prompt_for_branch(h)
                     prompt += shared_background
-                    try:
-                        idea=model("You are an autonomous researcher. Propose one specific experimental idea.",prompt).strip()
-                        error=None
-                    except APIError as exc:
-                        idea,error="",str(exc)
-                    if idea and not h.history:
+                    if method == "multi_ar" and not initial:
+                        pending_proposals[h.branch_id] = pool.submit(propose, prompt)
+                        continue
+                    idea, error = propose(prompt)
+                    if idea and initial:
                         siblings.append((h.branch_id,idea))
-                    plans.append((offset+len(records)+len(plans)+1,h.head,h.branch_id,idea,h.code,error))
+                    proposals[h.branch_id] = (idea, error)
+                for branch_id, job in pending_proposals.items():
+                    proposals[branch_id] = job.result()
+                plans = []
+                first_slot = offset + len(records) + 1
+                for slot, h in enumerate(batch, start=first_slot):
+                    idea, error = proposals[h.branch_id]
+                    plans.append((slot, h.head, h.branch_id, idea, h.code, error))
                 jobs=[pool.submit(candidate,*p) for p in plans]
                 for h,job in zip(batch,jobs):
                     rec,code=job.result()
@@ -192,21 +247,26 @@ def _run(method, history, inherit, sources, budget, output, evaluate, model,
             for _ in range(min(remaining,budget-len(records))):
                 draft=parent is root
                 instruction=ctx._draft_prompt(parent) if draft else ctx._improve_prompt(parent)
-                rec,code=candidate(offset+len(records)+1,parent.step_id,None,instruction,parent.code_snapshot)
+                slot = offset + len(records) + 1
+                node = u.MCTSNode(plan=instruction, action="draft" if draft else "improve",
+                                  code_snapshot=parent.code_snapshot, parent=parent, step_id=slot,
+                                  is_buggy=True)
+                parent.children.append(node)
+                rec, code = candidate(slot, parent.step_id, None, instruction, parent.code_snapshot)
                 records.append(rec)
                 score=rec["metric"]
-                node=u.MCTSNode(plan=instruction,action="draft" if draft else "improve",
-                         code_snapshot=code,parent=parent,primary_metric=score,step_id=rec["slot"],
-                         is_buggy=score is None)
+                node.code_snapshot = code
+                node.primary_metric = score
+                node.is_buggy = score is None
                 node.node_id = rec["id"]
+                node.error_context = candidate_error(rec)
                 ctx.journal.append(node)
-                node.analysis=analyze(rec)
+                node.analysis = analyze_aira(rec, node)
                 rec["analysis"] = node.analysis
                 remaining -= 1
                 rec["expansion_remaining"] = remaining
                 writer.append(rec, code, node.action, None)
                 if score is not None:
-                    parent.children.append(node)
                     for n in path+[node]:
                         n.increment_explore_count()
                         n.add_value(score)
@@ -238,7 +298,7 @@ def _run(method, history, inherit, sources, budget, output, evaluate, model,
             instruction += getattr(db, "reference_summary", "")
             rec, code = candidate(slot, p.step_id, p.island, instruction, p.code_snapshot)
             records.append(rec)
-            analysis = analyze(rec)
+            analysis = analyze_oe(rec)
             rec["analysis"] = analysis
             if rec["metric"] is not None:
                 db.add(u.Program(parent_id=p.id,generation=p.generation+1,island=p.island,
@@ -247,7 +307,9 @@ def _run(method, history, inherit, sources, budget, output, evaluate, model,
                        complexity=u.compute_complexity(code),
                        diversity=u.compute_diversity(code,db._reference_programs)),iteration=slot)
             db.island_generations[island] += 1
-            if not pending and max(db.island_generations)-db.last_migration_gen>=db.migration_interval:
+            if isinstance(db, ImportedHistoryDatabase):
+                db.advance_migration_clock()
+            elif not pending and max(db.island_generations)-db.last_migration_gen>=db.migration_interval:
                 db.migrate_programs()
             oe_state.save(writer, slot, db, pending, oe_baseline, original_reference)
             writer.append(rec, code, "evolve", p.island)

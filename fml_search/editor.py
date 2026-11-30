@@ -130,10 +130,19 @@ def validate_names(sources):
         names.add(path)
 
 
-def edit_prompt(task, instruction, sources):
+def edit_prompt(task, instruction, sources, *, metric, direction):
     files = "\n\n".join(f"### FILE: {name}\n{text}" for name,text in sources.items())
-    return (f"## Task Context\n{task}\n\n## Instruction\n{instruction}\n\n## Target files\n{files}\n\n"
-            "Make targeted, minimal changes. Preserve unrelated behavior. Use exact target names. "
+    return (f"## Task Context\n{task}\n\n"
+            f"## Optimization Target\nMetric: {metric} ({direction} is better)\n\n"
+            f"## Instruction\n{instruction}\n\n## Target files\n{files}\n\n"
+            "## Implementation Guidelines\n"
+            "- Implement the requested behavior. Make targeted, minimal changes "
+            "and preserve unrelated behavior.\n"
+            "- Preserve existing imports, class structure, and function signatures unless "
+            "the instruction explicitly requires modifying them.\n"
+            "- Do not add command-line arguments.\n"
+            "- Write complete, runnable code. Do not skip sections or leave placeholders.\n"
+            "- Modify only the listed target files and use their exact names.\n\n"
             "Return only edited files, each starting with '### FILE: <name>'. "
             "Use a fenced complete file for small sources or line-delimited SEARCH/REPLACE blocks "
             "for larger sources. Block delimiters are <<<<<<< SEARCH, =======, and >>>>>>> REPLACE.")

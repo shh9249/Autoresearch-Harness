@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 from . import rebuild, resume_search, run_search
 from .checkpoint import History, candidate_row, dump
 from .test_resume import METHODS, score, worker
+from .test_search import comparable_records, edit
+from . import oe_state
 
 
 class OESourceTests(unittest.TestCase):
@@ -15,6 +17,53 @@ class OESourceTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name)
+
+    def test_imported_clock_continues_from_87_unique_candidates(self):
+        rows = []
+        for step in range(88):
+            name = f"{step}.sources.json"
+            dump(self.tmp/name, {"solve.py": f"x = {step}\n"})
+            rows.append(candidate_row(f"ar-{step}", f"ar-{step-1}" if step else None,
+                                      step, name, step, f"Original candidate {step}"))
+        rows.append(candidate_row("failed", "ar-87", 88, None, None, "Failed candidate"))
+        source = self.tmp/"ar-input.json"
+        dump(source, dict(source="ar", candidates=rows, cutoff=88, task="x", metric="x",
+                          direction="higher", task_description="Increase x.",
+                          evaluation_protocol={}, task_system=""))
+
+        def model(role, prompt):
+            return edit(200) if "editing existing source" in role else worker(role, prompt)
+
+        cfg = dict(method="openevolve", history_mode="inherit", model=model, evaluate=score)
+        part = self.tmp/"oe-89-90"
+        resume_search(source, **cfg, budget=2, output=part)
+        hist = History.read(part/"checkpoint.json")
+        db, pending, *_ = oe_state.load(hist, None)
+        self.assertEqual(db.imported_migration_progress, 29)
+        self.assertEqual(db.last_migration_gen, 0)
+        self.assertEqual(len(pending), 1)
+        archive_steps = [db.programs[k].step_id for k in db.archive]
+        self.assertEqual(len(set(archive_steps)), len(archive_steps))
+        self.assertTrue({89, 90}.issubset(archive_steps))
+        self.assertFalse(any(p.migrated for p in db.programs.values()))
+
+        end = self.tmp/"oe-91"
+        resume_search(part/"checkpoint.json", **cfg, budget=1, output=end)
+        hist = History.read(end/"checkpoint.json")
+        db, pending, *_ = oe_state.load(hist, None)
+        self.assertEqual(db.imported_migration_progress, 0)
+        self.assertEqual(db.last_migration_gen, 1)
+        self.assertEqual(pending, [])
+        self.assertTrue(any(p.migrated for p in db.programs.values()))
+        self.assertFalse(any(p.migrated and p.step_id < 89 for p in db.programs.values()))
+        self.assertEqual([r["step"] for r in hist.rows], list(range(92)))
+        self.assertEqual(hist.by_step[88]["id"], "failed")
+        self.assertTrue(all(hist.by_step[s]["parent_id"].startswith("ar-") for s in (89, 90, 91)))
+
+        # Switching back to AIRA creates one node and one score per physical evaluation.
+        root, journal, _, _ = rebuild.mcts(hist, True, hist.sources(hist.best))
+        self.assertEqual(len(journal.nodes), 91)
+        self.assertEqual(root.explore_count, 90)
 
     def test_all_native_source_target_pairs(self):
         for source in METHODS:
@@ -52,8 +101,8 @@ class OESourceTests(unittest.TestCase):
                 dest = self.tmp/f"resumed-{cut}"
                 tail = resume_search(out/"prefix.json", method="openevolve", history_mode="inherit",
                                      budget=24-cut, output=dest, evaluate=score, model=capture(restored))
-                self.assertEqual(restored, original[2*cut:])
-                self.assertEqual(tail, all_rows[cut:])
+                self.assertEqual(restored, original[3*cut:])
+                self.assertEqual(comparable_records(tail), comparable_records(all_rows[cut:]))
                 def native(path):
                     with gzip.open(path, "rt", encoding="utf-8") as stream:
                         return json.load(stream)
@@ -69,7 +118,7 @@ class OESourceTests(unittest.TestCase):
         rows = []
         items = [(0,None,0,1,"seed"),(1,0,1,7,"evolve"),("m1",1,1,7,"migration"),
                  ("m2","m1",1,7,"migrate"),(2,"m2",2,5,"evolve"),(3,2,3,None,"evolve"),
-                 (4,2,4,None,"evolve"),(5,2,5,9,"evolve")]
+                 (4,2,4,None,"evolve"),(5,3,5,9,"evolve")]
         for cid, parent, step, value, action in items:
             path = f"{step}.sources.json" if value is not None else None
             if path:
@@ -87,11 +136,15 @@ class OESourceTests(unittest.TestCase):
         self.assertEqual((tree.explore_count,tree.cumulative_value),(3,21))
         for method in ("ar","multi_ar","aira_mcts"):
             calls = []
+            proposals = []
             def model(role, prompt):
                 calls.append(prompt)
+                if "Propose one" in role:
+                    proposals.append(prompt)
                 return worker(role, prompt)
+            output = self.tmp/method
             records = resume_search(p, method=method, history_mode="inherit", budget=3,
-                                    output=self.tmp/method, model=model, evaluate=score)
+                                    output=output, model=model, evaluate=score)
             self.assertNotIn("Trial m1", calls[0])
             self.assertNotIn("Trial 4", calls[0])
             if method == "ar":
@@ -99,6 +152,17 @@ class OESourceTests(unittest.TestCase):
                 self.assertIn("Trial 3",calls[0])
             elif method == "multi_ar":
                 self.assertEqual([r["parent_id"] for r in records],[5,1,0])
+                self.assertEqual(len(proposals), 3)
+                for prompt, original_ids in zip(proposals, [{1,2,3,5}, {1}, set()]):
+                    self.assertNotIn("Shared OE history", prompt)
+                    branch_history = prompt.split("## Branch History (this branch only)", 1)[1]
+                    branch_history = branch_history.split("## Cross-branch Journal", 1)[0]
+                    visible = {cid for cid in range(1,6) if f"Trial {cid}" in branch_history}
+                    self.assertEqual(visible, original_ids)
+                    self.assertNotIn("Trial m1", branch_history)
+                after = History.read(output/"checkpoint.json")
+                self.assertEqual(list(after.by_step), list(range(9)))
+                self.assertEqual(after.by_step[5]["parent_id"], 3)
         with self.assertRaisesRegex(ValueError, "native state sidecar"):
             resume_search(p, method="openevolve", history_mode="inherit", budget=1,
                           output=self.tmp/"missing", model=worker, evaluate=score)

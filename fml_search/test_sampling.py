@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from . import APIError, sample_search
 from . import candidate
-from .control import decide
+from .control import decide, deepseek_decision
 from .test_search import edit
 from .test_resume import score, worker
 
@@ -43,8 +43,9 @@ class SamplingTests(unittest.TestCase):
             idx = i%4
             self.assertEqual(o["budget"]["used"], [0,2,5,8][idx])
             self.assertEqual(o["budget"]["next_stage_budget"], [2,3,3,3][idx])
-            flat = [r for s in o["research_history"] for b in s["branches"].values() for r in b]
-            self.assertEqual(sorted(r["current_id"] for r in flat), list(range(1, o["budget"]["used"]+1)))
+            flat = [r for s in o["research_history"] for r in s["candidates"]]
+            self.assertEqual([r["step"] for r in flat], list(range(1, o["budget"]["used"]+1)))
+            self.assertEqual([r["current_id"] for r in flat], [r["step"] + (i//4)*11 for r in flat])
             for r in flat:
                 self.assertEqual(r["status"], "valid")
                 self.assertNotEqual(r["change_summary"], r["proposal"])
@@ -53,11 +54,15 @@ class SamplingTests(unittest.TestCase):
                 self.assertEqual(o["current_state"]["consecutive_stages"], 2)
                 self.assertEqual(o["current_state"]["consecutive_candidates"], 5)
                 self.assertEqual([b["best_score"] for b in o["current_state"]["branches"]], [3,2])
-                self.assertEqual([r["round_idx"] for r in o["research_history"][1]["branches"]["0"]], [0,1])
+                stage = o["research_history"][1]
+                self.assertEqual([r["round_idx"] for r in stage["candidates"] if r["config_id"]["branch"] == 0], [0,1])
+                self.assertEqual((stage["best_before"], stage["best_after"]), (1, 3))
         self.assertEqual(result["leaves"][0]["configs"],choices)
         leaf = json.loads((self.out/result["leaves"][0]["path"]).read_text())
         self.assertEqual(leaf["budget"]["next_stage_budget"], 0)
-        self.assertEqual(sum(len(b) for s in leaf["research_history"] for b in s["branches"].values()),11)
+        self.assertEqual(sum(len(s["candidates"]) for s in leaf["research_history"]),11)
+        self.assertEqual(leaf["schema_version"], 2)
+        self.assertNotIn("schema_version", seen[0])
 
     def test_full_tree_executes_each_edge_once(self):
         calls = []
@@ -75,6 +80,16 @@ class SamplingTests(unittest.TestCase):
         self.assertEqual(len(set(tuple(l["configs"]) for l in result["leaves"])),16)
         self.assertEqual(len(set(calls)),60)
         self.assertEqual(len(list(self.out.rglob("trajectory.json"))),60)
+        physical_ids = [r["id"] for f in self.out.rglob("trajectory.json")
+                        for r in json.loads(f.read_text())["records"]]
+        self.assertEqual(sorted(physical_ids), list(range(1, 61)))
+        for leaf in result["leaves"]:
+            rows = json.loads((self.out/leaf["checkpoint"]).read_text())["candidates"]
+            prior = set()
+            for r in rows:
+                if r["step"]:
+                    self.assertIn(r["parent_id"], prior)
+                prior.add(r["id"])
 
     def test_review_and_execution_share_repair_allowance(self):
         edits = iter([1,2,3,0,0,0])
@@ -110,6 +125,8 @@ class SamplingTests(unittest.TestCase):
                       controller_model=lambda *_:'{"reason":"Use AR.","config_id":"ar"}')
         t=json.loads(next(self.out.rglob("trajectory.json")).read_text())["records"][0]
         self.assertEqual(t["candidate_status"],"no-op")
+        data = json.loads(next(self.out.rglob("path.json")).read_text())
+        self.assertEqual(data["research_history"][0]["candidates"][0]["status"], "no_op")
         self.assertEqual(len(t["attempts"]),2)
         self.assertTrue(all("review" in a for a in t["attempts"]))
 
@@ -125,3 +142,59 @@ class SamplingTests(unittest.TestCase):
         with patch.dict(os.environ, DEEPSEEK_API_KEY="offline-test"), patch.object(
                 candidate, "urlopen", side_effect=response):
             self.assertEqual(candidate.deepseek_json("JSON","test"),"{}")
+
+    def test_decision_validation_feedback_and_strict_transport(self):
+        for invalid, diagnostic in [
+            ('{"reason":"OK","config_id":"ar","config_id":"multi_ar"}', "Duplicate JSON key"),
+            (json.dumps(dict(config_id="ar", reason="x"*101)), "100 characters"),
+            (json.dumps(dict(config_id="ar", reason="继续")), "English"),
+            (json.dumps(dict(config_id="openevolve", reason="Try islands")), "config_id must be one of"),
+        ]:
+            prompts = []
+            def controller(role, prompt):
+                prompts.append(role)
+                return invalid if len(prompts) == 1 else '{"reason":"Continue AR.","config_id":"ar"}'
+            self.assertEqual(decide(controller, {})["config_id"], "ar")
+            self.assertIn(diagnostic, prompts[1])
+        def response(req, timeout):
+            self.assertIn("/beta/chat/completions", req.full_url)
+            payload = json.loads(req.data)
+            fn = payload["tools"][0]["function"]
+            self.assertTrue(fn["strict"])
+            self.assertFalse(fn["parameters"]["additionalProperties"])
+            self.assertEqual(fn["parameters"]["properties"]["config_id"]["enum"], ["ar", "multi_ar"])
+            self.assertEqual(payload["tool_choice"]["function"]["name"], fn["name"])
+            self.assertEqual(payload["thinking"], {"type":"disabled"})
+            call = dict(function=dict(name=fn["name"], arguments='{"reason":"Explore.","config_id":"multi_ar"}'))
+            return io.BytesIO(json.dumps(dict(choices=[dict(message=dict(tool_calls=[call]))])).encode())
+        with patch.dict(os.environ, DEEPSEEK_API_KEY="offline-test"), patch.object(candidate, "urlopen", side_effect=response):
+            self.assertEqual(decide(deepseek_decision, {})["config_id"], "multi_ar")
+
+    def test_rounded_lower_metric_and_missing_summary(self):
+        self.args.update(baseline=3.456789, evaluate=lambda _:1.234567, direction="lower")
+        summaries = iter([None, "Changed x."])
+        self.args["review_model"] = lambda *_: json.dumps(dict(verdict="ok", change_summary=next(summaries), feedback=""))
+        result = sample_search("independent", **self.args, B=2,T=2,
+                               controller_model=lambda *_:'{"reason":"Continue.","config_id":"ar"}')
+        leaf = result["leaves"][0]
+        stages = json.loads((self.out/leaf["path"]).read_text())["research_history"]
+        self.assertEqual([(s["best_before"], s["best_after"]) for s in stages], [(3.4568,1.2346),(1.2346,1.2346)])
+        first, last = [s["candidates"][0] for s in stages]
+        self.assertIsNone(first["change_summary"])
+        self.assertEqual(first["status"], "valid")
+        self.assertEqual(last["score"], 1.2346)
+        self.assertIn("score = 1.2346", last["change_summary"])
+        self.assertEqual(leaf["best_score"], 1.234567)
+
+    def test_summary_failure_still_checks_verdict_and_evaluates(self):
+        def review(role, prompt):
+            if "Return only verdict and feedback" in role:
+                return '{"verdict":"ok","feedback":""}'
+            raise APIError("Summary request failed")
+        self.args.update(review_model=review)
+        result = sample_search("independent", **self.args, B=1,T=1,
+                               controller_model=lambda *_:'{"reason":"Explore.","config_id":"ar"}')
+        data = json.loads((self.out/result["leaves"][0]["path"]).read_text())
+        row, = data["research_history"][0]["candidates"]
+        self.assertEqual(row["status"], "valid")
+        self.assertIsNone(row["change_summary"])

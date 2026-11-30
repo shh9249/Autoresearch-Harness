@@ -4,9 +4,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import rebuild, resume_search, run_search
+from . import rebuild, resume_search, run_search, upstream
 from .checkpoint import History, candidate_row, dump
 from .test_resume import score, worker
+from .test_search import accept_review, comparable_records
 
 
 class BranchAndTreeTests(unittest.TestCase):
@@ -48,13 +49,13 @@ class BranchAndTreeTests(unittest.TestCase):
                     prefix = run_search(**cfg, budget=boundary, output=directory/"part", model=runner(split))
                     tail = resume_search(directory/"part"/"checkpoint.json", method=name, history_mode="inherit",
                                          budget=7-boundary, output=directory/"end", evaluate=score, model=runner(split))
-                    self.assertEqual(prefix+tail, all_rows)
-                    # Parallel edits can arrive in a different order.
+                    self.assertEqual(comparable_records(prefix+tail), comparable_records(all_rows))
+                    # Parallel proposals and edits can arrive in a different order.
                     self.assertEqual(Counter(split), Counter(full))
-                    self.assertEqual([c for c in split if "Propose one" in c[0]],
-                                     [c for c in full if "Propose one" in c[0]])
+                    self.assertEqual([c for c in split if "[BRANCH INITIALISATION]" in c[1]],
+                                     [c for c in full if "[BRANCH INITIALISATION]" in c[1]])
 
-    def test_shared_ar_background_survives_partial_wave_and_historical_cutoff(self):
+    def test_copied_ar_history_survives_partial_wave_and_historical_cutoff(self):
         p = self.fixture("ar", [(None,0,None),(0,4,None),(1,8,None)])
         cfg = dict(method="multi_ar", history_mode="inherit", evaluate=score)
         all_prompts, tail_prompts = [], []
@@ -70,9 +71,10 @@ class BranchAndTreeTests(unittest.TestCase):
         dump(self.tmp/"full"/"at3.json", cropped)
         tail = resume_search(self.tmp/"full"/"at3.json", **cfg, budget=6, output=self.tmp/"end",
                              model=model(tail_prompts))
-        self.assertEqual(tail, run[1:])
-        self.assertEqual(tail_prompts, all_prompts[1:])
-        self.assertIn("Shared AR history", tail_prompts[0])
+        self.assertEqual(comparable_records(tail), comparable_records(run[1:]))
+        self.assertCountEqual(tail_prompts, all_prompts[1:])
+        self.assertIn("Trial 1", tail_prompts[0].split("## Branch History (this branch only)", 1)[1])
+        self.assertNotIn("Shared AR history", tail_prompts[0])
 
     def test_flatten_and_record_breaker_seeds(self):
         for src in ("multi_ar", "aira_mcts"):
@@ -90,6 +92,33 @@ class BranchAndTreeTests(unittest.TestCase):
                              output=self.tmp/"seeds", model=worker, evaluate=score)
         self.assertEqual([r["parent"] for r in rows], [4,1,0])
 
+    def test_aira_to_multibranch_shows_only_the_seed_ancestry(self):
+        source = self.fixture("aira_mcts", [(None,1,None), (0,8,None), (0,3,None),
+                                           (1,7,None), (2,None,None), (4,10,None), (1,6,None)])
+        prompts = []
+        def model(role, prompt):
+            if "Propose one" in role:
+                prompts.append(prompt)
+            return worker(role, prompt)
+
+        cfg = dict(method="multi_ar", history_mode="inherit", model=model, evaluate=score)
+        part = self.tmp/"seeded-branches"
+        first, = resume_search(source, **cfg, budget=1, branches=3, output=part)
+        out = self.tmp/"remaining-branches"
+        tail = resume_search(part/"checkpoint.json", **cfg, budget=2, output=out)
+        self.assertEqual([r["parent"] for r in [first, *tail]], [5,1,0])
+        for prompt, steps in zip(prompts, [{2,4,5}, {1}, set()]):
+            self.assertNotIn("Shared AIRA history", prompt)
+            self.assertIn("Baseline: x = 1", prompt)
+            local = prompt.split("## Branch History (this branch only)", 1)[1].split(
+                "## Cross-branch Journal", 1)[0]
+            self.assertEqual({step for step in range(1,7) if f"Trial {step}" in local}, steps)
+        self.assertIn("Failure: failed", prompts[0])
+        self.assertIn("Increase the parameter by one.", prompts[1])
+        hist = History.read(out/"checkpoint.json")
+        self.assertEqual(list(hist.by_step), list(range(10)))
+        self.assertEqual(hist.by_step[5]["parent_id"], 4)
+
     def test_common_ancestor_counted_once(self):
         p = self.fixture("multi_ar", [(None,0,None),(0,4,0),(1,7,0),(1,None,1),(3,6,1)])
         h = History.read(p)
@@ -99,40 +128,68 @@ class BranchAndTreeTests(unittest.TestCase):
         self.assertEqual((root.explore_count,root.cumulative_value), (3,17))
         self.assertEqual(j.nodes[-1].parent.node_id, 3)
 
-    def test_branch_rank_and_reference_exclusion(self):
-        for direction, expected in [("higher",[1,2]),("lower",[0,2])]:
-            # The shared seed is a valid incumbent on every branch.
+    def test_aira_failed_leaves_remain_selectable_after_resume(self):
+        def reject(*_):
+            return dict(verdict="implementation_error", change_summary="Changed x.",
+                        feedback="Test failure before evaluation.")
+
+        def capture(role, prompt):
+            if "editing existing" in role:
+                self.assertIn("Describe your plan in 3-5 sentences before implementing.", prompt)
+            return worker(role, prompt)
+
+        start = self.tmp/"failed-aira"
+        original = run_search("aira_mcts", sources={"solve.py":"x = 0\n"}, baseline=0, task="Increase x.",
+                              budget=2, output=start, max_repairs=0, model=capture, review=reject,
+                              evaluate=lambda _: self.fail("Rejected edit reached the evaluator"))
+        self.assertTrue(all(row["status"] == "candidate_failed" for row in original))
+        hist = History.read(start/"checkpoint.json")
+        root, _, low, high = rebuild.mcts(hist, True, hist.sources(hist.best))
+        first, second = root.children
+        self.assertEqual([n.explore_count for n in (root, first, second)], [0, 0, 0])
+        self.assertEqual(upstream.uct_value(first, root, 1.41, high, low, "higher"), -1e8)
+        self.assertEqual(upstream.search_policy(root, 1.41, high, low, "higher"), [root, first])
+
+        def resume_worker(role, prompt):
+            if "editing existing" in role:
+                self.assertIn("Describe your improvement plan in 3-5 sentences before implementing.", prompt)
+                self.assertIn("### FILE: solve.py\nx = 1", prompt)
+            return worker(role, prompt)
+
+        out = self.tmp/"continued-aira"
+        row, = resume_search(start/"checkpoint.json", method="aira_mcts", history_mode="inherit",
+                             budget=1, output=out, model=resume_worker, review=accept_review, evaluate=score)
+        self.assertEqual((row["parent_id"], row["metric"]), (first.node_id, 2))
+        hist = History.read(out/"checkpoint.json")
+        root, _, _, _ = rebuild.mcts(hist, True, hist.sources(hist.best))
+        self.assertEqual([n.explore_count for n in (root, *root.children)], [1, 1, 0])
+
+    def test_oe_import_copies_all_multibranch_history(self):
+        for direction, expected_best in [("higher",2),("lower",1)]:
             vals = [5, 3, 9, 5, 4, 7, 7] if direction=="higher" else [5, 2, 9, 5, 4, 7, 3]
             p = self.fixture("multi_ar", list(zip([None,0,0,0,1,2,3], vals,
                                                   [None,0,1,2,0,1,2])), direction)
             h = History.read(p)
             db = rebuild.population(h, True, h.sources(h.best), islands=2)
-            self.assertEqual([r["branch"] for r in db.branch_import[:2]], expected)
-            ref = db.branch_import[-1]
-            self.assertEqual(ref["role"], "reference")
-            inactive = set(ref["steps"]) - {0}
-            self.assertFalse(inactive & {p.step_id for p in db.programs.values()})
-            self.assertIn(f"Branch {ref['branch']},", db.reference_summary)
+            self.assertEqual(db.get_best_program().step_id, expected_best)
+            for island, ids in enumerate(db.islands):
+                local_archive = db._archive_members_on_island(sorted(db.archive), island)
+                self.assertEqual(set(local_archive), ids)
+                self.assertEqual({db.programs[k].step_id for k in local_archive}, set(range(7)))
+                self.assertTrue(all(db.programs[k].island == island for k in local_archive))
             rows = resume_search(p, method="openevolve", history_mode="inherit", budget=4, islands=2,
                                  output=self.tmp/direction, model=worker, evaluate=score)
-            self.assertFalse(any(r["parent"] in inactive for r in rows))
-            self.assertIn("reference only", rows[0]["proposal"])
-            self.assertEqual(json.loads((self.tmp/direction/"branch_import.json").read_text()),db.branch_import)
+            self.assertEqual([r["group"] for r in rows], [0,1,0,1])
 
-    def test_nested_forks_and_chain(self):
+    def test_oe_import_copies_aira_forks(self):
         p = self.fixture("aira_mcts", [(None,0,None),(0,1,None),(0,2,None),(1,3,None),
                                        (1,4,None),(2,5,None),(3,6,None),(4,7,None),(7,None,None)])
         h = History.read(p)
-        def partition(n):
-            db = rebuild.population(h, True, h.sources(h.best), islands=n)
-            return [set(db.programs[i].step_id for i in s) for s in db.islands]
-        two = partition(2)
-        self.assertIn({1,3,4,6,7},two)
-        self.assertIn({0,2,5},two)
-        three = partition(3)
-        self.assertIn({0,2,5},three)
-        self.assertTrue(any({3,6}.issubset(s) for s in three))
-        self.assertTrue(any({4,7}.issubset(s) for s in three))
-        p = self.fixture("aira_mcts", [(None,0,None),(0,1,None),(1,2,None),(2,3,None)])
-        h = History.read(p)
-        self.assertEqual(partition(3), [{0,1,2,3},set(),set()])
+        db = rebuild.population(h, True, h.sources(h.best))
+        for members in db.islands:
+            by_step = {db.programs[k].step_id: db.programs[k] for k in members}
+            self.assertEqual(set(by_step), set(range(8)))
+            for step in range(1, 8):
+                source_parent = h.by_id[h.by_step[step]["parent_id"]]["step"]
+                self.assertEqual(by_step[step].parent_id, by_step[source_parent].id)
+        self.assertEqual(len(db.archive), 8)

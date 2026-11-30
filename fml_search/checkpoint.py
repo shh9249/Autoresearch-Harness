@@ -112,7 +112,8 @@ class History:
 
 
 class Writer:
-    def __init__(self, history, output, method, ar_context=None, multi_context=None, aira_context=None):
+    def __init__(self, history, output, method, ar_context=None, multi_context=None, aira_context=None,
+                 *, first_candidate_id=None):
         self.output = Path(output).resolve()
         self.path = self.output / "checkpoint.json"
         self.method = method
@@ -125,7 +126,12 @@ class Writer:
             self.meta["aira_context"] = aira_context
         self.rows = []
         self.ids = {step: row["id"] for step, row in history.by_step.items()}
-        self.used_ids = set(self.ids.values())
+        first_free = max((cid for cid in self.ids.values() if type(cid) is int), default=0) + 1
+        if first_candidate_id is None:
+            first_candidate_id = max(first_free, history.cutoff + 1)
+        if type(first_candidate_id) is not int or first_candidate_id < first_free:
+            raise ValueError("New candidate IDs must start beyond all imported integer IDs.")
+        self.id_offset = first_candidate_id - (history.cutoff + 1)
         for row in history.rows:
             copy = dict(row)
             if row.get("code_path"):
@@ -149,18 +155,15 @@ class Writer:
             self.publish(history.cutoff)
 
     def new_id(self, step):
-        # Existing producers may use integer IDs unrelated to their step numbers.
-        cid = step
-        while cid in self.used_ids:
-            cid = f"step-{cid}"
-        return cid
+        return step + self.id_offset
 
     def append(self, record, code, native_action, group):
         step = record["slot"]
         cid = record["id"]
         base = Path(f"slot-{step:05d}")
         snapshot = None
-        if record["metric"] is not None or any(a.get("evaluation_started") for a in record["attempts"]):
+        if (self.method in ("ar", "aira_mcts") or record["metric"] is not None
+                or any(a.get("evaluation_started") for a in record["attempts"])):
             snapshot = (base / "candidate.sources.json").as_posix()
             dump(self.output / snapshot, code)
         error = record.get("error")
@@ -174,13 +177,12 @@ class Writer:
         elif self.method == "openevolve":
             provenance["island"] = group
         for name in ("selection", "analysis", "expansion_remaining", "stage", "round_idx",
-                     "change_summary", "candidate_status"):
+                     "change_summary", "initial_change_summary", "candidate_status"):
             if name in record:
                 provenance[name] = record[name]
         self.rows.append(candidate_row(cid, record["parent_id"], step, snapshot, record["metric"],
                                        record["proposal"], error=error, provenance=provenance))
         self.ids[step] = cid
-        self.used_ids.add(cid)
         self.publish(step)
 
     def publish(self, cutoff):

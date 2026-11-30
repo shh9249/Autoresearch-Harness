@@ -3,7 +3,7 @@ import math
 from types import SimpleNamespace
 
 from . import upstream as u
-from . import multibranch
+from .oe_import import import_history
 
 
 def group_for(row, method, count):
@@ -50,6 +50,23 @@ def replay_ar(history, context):
     return records, improvements, incumbent
 
 
+def inherited_attempt(row, status):
+    return SimpleNamespace(step_id=row["step"], primary_metric=row["score"], status=status,
+                           description=row["description"] or str(row["error"] or ""),
+                           inherited_history=True, change_summary=row["provenance"].get("change_summary"),
+                           error=row["error"])
+
+
+def seed_lineage_history(history, seed):
+    attempts = []
+    row = seed
+    while row["parent_id"] is not None:
+        status = row["provenance"].get("status") or ("success" if row["score"] is not None else "crash")
+        attempts.append(inherited_attempt(row, status))
+        row = history.by_id[row["parent_id"]]
+    return list(reversed(attempts))
+
+
 def ar_heads(history, method, count, inherit, start_code):
     best = history.best
     first = history.root if inherit else best
@@ -74,12 +91,19 @@ def ar_heads(history, method, count, inherit, start_code):
         else:
             seeds = list(reversed(improvements[-count:]))
             seeds.extend([history.by_step[context["baseline_step"]]] * (count - len(seeds)))
+        copy_ar_history = method == "multi_ar" and history.meta["source"] == "ar"
         for head, row in zip(heads, seeds):
             head.head, head.best_metric = row["step"], row["score"]
             head.code = start_code if row is best else history.sources(row)
             head.parent_step_id, head.parent_metric = head.head, head.best_metric
             head.parent_idea = row["description"]
-            head.shared_ar_history = shared
+            if copy_ar_history:
+                head.history = [
+                    inherited_attempt(history.by_step[item.step_id], item.status)
+                    for item in shared
+                ]
+            elif method == "multi_ar":
+                head.history = seed_lineage_history(history, row)
         return heads, journal
     if inherit:
         for row in history.rows[1:]:
@@ -111,8 +135,6 @@ def aira_context(history, inherit, fresh):
             return history.aira_context
     first = history.root if inherit else history.best
     return dict(root_step=first["step"], log_after=0 if inherit else history.cutoff,
-                keep_failed_edges_through=(history.cutoff if inherit and history.meta["source"] in
-                                           ("ar", "multi_ar", "aira_mcts", "openevolve") else -1),
                 evaluated_only_through=history.cutoff if inherit and history.meta["source"] == "openevolve" else -1,
                 original_reference=not fresh)
 
@@ -130,27 +152,25 @@ def mcts(history, inherit, start_code):
         for row in history.rows[1:]:
             if row["step"] <= state["log_after"]:
                 continue
-            preserve_tree = row["step"] <= state["keep_failed_edges_through"]
             parent = usable[row["parent_id"]]
             if row["step"] <= state.get("evaluated_only_through", -1) and row["provenance"].get("evaluated") is False:
                 usable[row["id"]] = parent
                 continue
             score = row["score"]
+            error = row["error"]
             node = u.MCTSNode(plan=row["description"], parent=parent, step_id=row["step"],
                               action="draft" if parent is root else "improve",
                               primary_metric=score, is_buggy=score is None,
-                              code_snapshot=history.sources(row) if score is not None else None,
-                              error_context=row["error"])
+                              code_snapshot=history.sources(row) if row.get("code_path") else parent.code_snapshot,
+                              val_result=dict(success=score is not None, primary_metric=score, error=error),
+                              error_context=error.get("message", "") if isinstance(error, dict) else error)
             node.analysis = row["provenance"].get("analysis", "")
             node.node_id = row["id"]
             journal.append(node)
-            if score is None:
-                if preserve_tree:
-                    parent.children.append(node)
-                usable[row["id"]] = node if preserve_tree else parent
-                continue
             usable[row["id"]] = node
             parent.children.append(node)
+            if score is None:
+                continue
             low, high = min(low, score), max(high, score)
             ancestor = node
             while ancestor is not None:
@@ -160,93 +180,23 @@ def mcts(history, inherit, start_code):
     return root, journal, low, high
 
 
-def lineage_islands(history, count, *, balance_subtrees=False):
-    """Partition the scored lineage at forks. Retain failed rows in public history."""
-    root_id = history.root["id"]
-    nearest = {root_id: root_id}
-    children = {root_id: []}
-    parents = {}
-    for row in history.rows[1:]:
-        cid = row["id"]
-        parent = parents[cid] = nearest[row["parent_id"]]
-        if row["score"] is None:
-            nearest[cid] = parent
-        else:
-            nearest[cid] = cid
-            children[parent].append(cid)
-            children[cid] = []
-    if balance_subtrees:
-        islands = {cid: 0 for cid in children}
-        depth = {root_id: 0}
-        for cid in children:
-            if cid != root_id:
-                depth[cid] = depth[parents[cid]] + 1
-        for new_island in range(1, count):
-            # Compute the size still attached to each node after previous cuts.
-            sizes = {}
-            for cid, kids in reversed(children.items()):
-                sizes[cid] = 1 + sum(sizes[k] for k in kids if islands[k] == islands[cid])
-            totals = [0] * new_island
-            for island in islands.values():
-                totals[island] += 1
-            cut, priority = None, None
-            for cid, kids in children.items():
-                siblings = [k for k in kids if islands[k] == islands[cid]]
-                if len(siblings) < 2:
-                    continue
-                for k in siblings:
-                    size = sizes[k]
-                    gain = size * (totals[islands[cid]] - size)
-                    # Prefer intact shallow subtrees. At equal depth maximize
-                    # the reduction in sum of squared island populations.
-                    key = (-depth[cid], gain)
-                    if priority is None or key > priority:
-                        cut, priority = k, key
-            if cut is None:
-                break
-            old_island = islands[cut]
-            stack = [cut]
-            while stack:
-                cid = stack.pop()
-                islands[cid] = new_island
-                stack.extend(k for k in children[cid] if islands[k] == old_island)
-        return {cid: islands[ancestor] for cid, ancestor in nearest.items()}
-    sizes, main_child = {}, {}
-    for cid, siblings in reversed(children.items()):
-        sizes[cid] = 1 + sum(sizes[s] for s in siblings)
-        if siblings:
-            main_child[cid] = max(siblings, key=sizes.__getitem__)
-    islands = {root_id: 0}
-    next_island = 1
-    for row in history.rows[1:]:
-        cid = row["id"]
-        parent = parents[cid]
-        islands[cid] = islands[parent]
-        if row["score"] is not None and main_child[parent] != cid and next_island < count:
-            islands[cid] = next_island
-            next_island += 1
-    return islands
-
-
 def population(history, inherit, start_code, islands=3):
+    if inherit and history.meta["source"] in ("ar", "multi_ar", "aira_mcts"):
+        return import_history(history, islands)
     db = u.ProgramDatabase(metric_direction=history.meta["direction"], num_islands=islands)
-    if inherit and history.meta["source"] == "multi_ar":
-        return multibranch.branch_population(history, db)
     first = history.root if inherit else history.best
     code = history.sources(first) if inherit and first is not history.best else start_code
     seeds = []
-    source = history.meta["source"]
-    lineage = (lineage_islands(history, db.num_islands, balance_subtrees=source == "aira_mcts")
-               if inherit and source in ("ar", "aira_mcts") else None)
-    for island in range(1 if lineage else db.num_islands):
+    for island in range(db.num_islands):
         seed = u.Program(code_snapshot=code, island=island, step_id=first["step"], action="seed",
-                         primary_metric=first["score"], is_buggy=False, complexity=u.compute_complexity(code))
+                         primary_metric=first["score"], is_buggy=False, complexity=u.compute_complexity(code),
+                         diversity=0.5)
         db.add(seed)
         seeds.append(seed)
     if inherit:
-        parents = {first["id"]: seeds[0] if lineage else None}
+        parents = {first["id"]: None}
         for row in history.rows[1:]:
-            island = lineage[row["id"]] if lineage else group_for(row, "openevolve", db.num_islands)
+            island = group_for(row, "openevolve", db.num_islands)
             parent = parents[row["parent_id"]] or seeds[island]
             if row["score"] is None:
                 parents[row["id"]] = parent

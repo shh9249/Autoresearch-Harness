@@ -10,7 +10,7 @@ from ..benchmarks.ale import adapter
 from .api_relay import request
 from .candidate import CandidateFailure, deepseek, deepseek_json
 from .checkpoint import dump
-from .control import review_edit
+from .control import deepseek_decision, review_edit
 from .sampling import sample_search
 from .search import resume_search, run_search
 
@@ -35,6 +35,11 @@ def run_part(part, root, relay=None):
             if relay is not None:
                 return request(relay, role, prompt, True)
             return deepseek_json(role, prompt)
+    def controller(role, prompt):
+        with gate:
+            if relay is not None:
+                return request(relay, role, prompt, True, controller=True)
+            return deepseek_decision(role, prompt)
     def evaluate(directory):
         result = adapter.evaluate(dict(task_id="ahc026", public_seed=0, candidate_id=str(directory),
                                        source_path=str(directory/"solve.py"), language="python",
@@ -69,7 +74,7 @@ def run_part(part, root, relay=None):
     if part != "switches":
         return sample_search(part, **cfg, allowed_scope=scope, baseline_parameters={"target_stack_offset":1},
                              B=4 if part=="independent" else 10, T=2, K=3, R=1, output=target,
-                             evaluate=evaluate, model=plain, controller_model=structured, review_model=structured)
+                             evaluate=evaluate, model=plain, controller_model=controller, review_model=structured)
     target.mkdir()
     common = dict(model=plain, review=partial(review_edit,structured), evaluate=evaluate, budget=5,
                   branches=3, islands=2)

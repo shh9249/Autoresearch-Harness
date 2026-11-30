@@ -9,6 +9,11 @@ def branch_id(row):
     return origin.get("branch", origin.get("group"))
 
 
+def needs_initial_proposal(head):
+    # Imported attempts are visible history. The branch still has to initialize its own search.
+    return not head.history or u.is_inherited_attempt(head.history[-1])
+
+
 def entry(history, heads, journal, shared, baseline_step, reference):
     """Capture the boundary once. Later checkpoints replay only committed rows."""
     return dict(start=history.cutoff, baseline_step=baseline_step, original_reference=reference,
@@ -66,7 +71,7 @@ def restore(history, state, *, load_codes=True):
         head = heads[group]
         if group == 0:
             wave_start, siblings = len(journal), []
-        if not head.history and row["description"]:
+        if needs_initial_proposal(head) and row["description"]:
             siblings.append((group, row["description"]))
         value = row["score"]
         keep = value is not None and (value > head.best_metric if history.meta["direction"] == "higher"
@@ -84,60 +89,3 @@ def restore(history, state, *, load_codes=True):
         for head in heads:
             head.code = history.sources(history.by_step[head.head])
     return heads, journal, cursor, wave_start if cursor else len(journal), siblings if cursor else []
-
-
-def branch_population(history, db):
-    state = context(history)
-    groups = {}
-    for group, saved in enumerate(state["branches"]):
-        rows = {r["step_id"] for r in saved["history"]}
-        groups[group] = {saved["seed"], *rows}
-    for group, row in events(history, state):
-        groups[group].add(row["step"])
-    maximize = history.meta["direction"] == "higher"
-    choose = max if maximize else min
-    def best_step(steps):
-        valid = [s for s in sorted(steps) if history.by_step[s]["score"] is not None]
-        return choose(valid, key=lambda s: history.by_step[s]["score"])
-    best = {g: best_step(steps) for g, steps in groups.items()}
-    order = sorted(groups, key=lambda g: history.by_step[best[g]]["score"], reverse=maximize)
-    manifest = []
-    references = []
-    db.source_failures = {}
-    for rank, group in enumerate(order):
-        active = rank < db.num_islands
-        steps = sorted(groups[group])
-        manifest.append(dict(branch=group, role="active" if active else "reference",
-                             island=rank if active else None, steps=steps, best_step=best[group]))
-        if not active:
-            row = history.by_step[best[group]]
-            references.append(f"Branch {group}, best step {row['step']}, {history.meta['metric']}="
-                              f"{row['score']}: {row['description']}")
-            continue
-        imported = {}
-        failures = []
-        for step in steps:
-            row = history.by_step[step]
-            parent = imported.get(row["parent_id"])
-            if row["score"] is None:
-                failures.append(f"Step {step}: {row['description']} | {row['error']}")
-                imported[row["id"]] = parent
-                continue
-            code = history.sources(row)
-            program = u.Program(code_snapshot=code, island=rank, step_id=step,
-                                parent_id=parent.id if parent else None,
-                                generation=parent.generation+1 if parent else 0,
-                                action="evolve" if parent else "seed", primary_metric=row["score"],
-                                is_buggy=False, changes_description=row["description"],
-                                complexity=u.compute_complexity(code),
-                                diversity=u.compute_diversity(code, db._reference_programs))
-            db.add(program, iteration=step)
-            imported[row["id"]] = program
-        db.island_generations[rank] = sum(s > state["start"] for s in steps)
-        if failures:
-            db.source_failures[rank] = "\n\n## Failed source attempts on this island\n" + "\n".join(failures[-8:])
-    db.last_migration_gen = max(db.island_generations)
-    db.branch_import = manifest
-    db.reference_summary = ("\n\n## Other source branches (reference only)\n" + "\n".join(references)
-                            if references else "")
-    return db

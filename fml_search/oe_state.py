@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from . import upstream as u
+from .oe_import import ImportedHistoryDatabase
 
 
 def save(writer, step, db, pending, baseline_step, reference):
@@ -38,7 +39,8 @@ def load(history, requested_islands):
     fields = data["fields"]
     if requested_islands is not None and requested_islands != fields["num_islands"]:
         raise ValueError("Native OE continuation must retain the saved island count")
-    db = u.ProgramDatabase()
+    database_type = ImportedHistoryDatabase if "imported_archive_owner" in fields else u.ProgramDatabase
+    db = database_type(num_islands=fields["num_islands"])
     db.__dict__.update(fields)
     db.islands = [set(group) for group in fields["islands"]]
     db.archive = set(fields["archive"])

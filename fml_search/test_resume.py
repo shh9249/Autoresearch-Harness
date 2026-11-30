@@ -6,15 +6,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import resume_search, run_search
-from . import rebuild
+from . import rebuild, upstream
 from .checkpoint import History, candidate_row, dump
-from .test_search import edit
+from .test_search import accept_review, edit
 
 
 METHODS = ("ar", "multi_ar", "aira_mcts", "openevolve")
 
 
 def worker(role, prompt):
+    if "verify the original proposal" in role or "summarize the actual" in role:
+        return json.dumps(accept_review())
     if "editing existing source" in role:
         value = int(re.search(r"### FILE: solve.py\nx = (\d+)", prompt)[1])
         return edit(value + 1)
@@ -86,10 +88,14 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual((heads[0].head, heads[0].best_metric), (10, 7))
         root, tree_journal, low, high = rebuild.mcts(hist, True, code)
         self.assertEqual((root.explore_count, root.cumulative_value), (2, 11))
-        self.assertEqual(root.children[0].children[0].node_id, "other")
+        self.assertEqual([n.node_id for n in root.children[0].children], ["error", "other"])
+        self.assertEqual(upstream.search_policy(root, 1.41, high, low, "higher")[-1].node_id, "other")
         self.assertEqual((low, high, len(tree_journal.buggy_nodes)), (4, 7, 1))
         db = rebuild.population(hist, True, code)
         self.assertEqual(db.programs[db.best_program_id].step_id, 10)
+        self.assertEqual([p.diversity for p in db.programs.values() if p.step_id == 0], [0.5] * db.num_islands)
+        seeded = rebuild.population(hist, False, code)
+        self.assertTrue(all(p.step_id == 10 and p.diversity == 0.5 for p in seeded.programs.values()))
         self.assertTrue(db.archive and db._reference_programs)
         self.assertNotIn(19, {p.step_id for p in db.programs.values()})
 
@@ -101,7 +107,7 @@ class ResumeTests(unittest.TestCase):
         dump(self.path, self.data)
         row, = resume_search(self.path, method="ar", history_mode="best_only", budget=1,
                              output=self.root/"collision", model=worker, evaluate=score)
-        self.assertEqual((row["slot"], row["id"], row["parent_id"]), (21, "step-21", "best"))
+        self.assertEqual((row["slot"], row["id"], row["parent_id"]), (21, 22, "best"))
 
     def test_chained_switches_keep_archive_and_global_steps(self):
         out = self.root / "fresh"
@@ -120,10 +126,15 @@ class ResumeTests(unittest.TestCase):
 
     def test_lower_metric_and_output_isolation(self):
         self.data["direction"] = "lower"
+        self.data["metric"] = "val_bpb"
         dump(self.path, self.data)
         out = self.root / "isolated"
+        def model(role, prompt):
+            if "editing existing source" in role:
+                self.assertIn("Metric: val_bpb (lower is better)", prompt)
+            return worker(role, prompt)
         row, = resume_search(self.path, method="ar", history_mode="best_only", budget=1,
-                             output=out, model=worker, evaluate=score)
+                             output=out, model=model, evaluate=score)
         self.assertEqual(row["parent_id"], "base")
         self.assertEqual(row["selection"], "discard")
         with self.assertRaises(FileExistsError):
